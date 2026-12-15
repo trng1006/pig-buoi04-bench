@@ -1,0 +1,4 @@
+results_cluster/
+data/bz2/
+data/*.csv
+__pycache__/

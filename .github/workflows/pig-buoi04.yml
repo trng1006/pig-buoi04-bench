@@ -1,0 +1,163 @@
+name: Buoi 04 Apache Pig on Hadoop (7-VM Parallel Benchmark)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  prep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Print runner specs & free disk space
+        run: |
+          echo "vCPU=$(nproc) | RAM=$(free -g | awk '/Mem:/{print $2}')G"
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h /
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build & cache Hadoop 3.3.6 + Pig 0.17.0 + Spark 3.5.3 image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./cluster-ubuntu
+          file: ./cluster-ubuntu/Dockerfile
+          tags: hadoop-pig-buoi04-test:3.3.6-0.17.0
+          load: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Cache Data Expo 2009 (.csv.bz2 + carriers.csv)
+        id: data-cache
+        uses: actions/cache@v4
+        with:
+          path: data/bz2
+          key: dataexpo-2009-12y-v1-${{ hashFiles('data/download_dataexpo.sh') }}
+
+      - name: Parallel fetch dataset on cache miss
+        if: steps.data-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p results_cluster data/bz2
+          T0=$(date +%s)
+          BZ_DIR="$PWD/data/bz2" bash data/download_dataexpo.sh fetch
+          T1=$(date +%s)
+          printf "%-20s : %d giay\n" "prep_fetch_12y" "$((T1 - T0))" | tee results_cluster/timing_prep.txt
+
+      - name: Upload prep timing
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-prep
+          path: results_cluster/timing_prep.txt
+          if-no-files-found: ignore
+
+  run-phases:
+    needs: [prep]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        phase: [part1a, part1b, part2a, part2b, bt15, bt21_24, bt25]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Print runner specs & free disk space
+        run: |
+          echo "Job=${{ matrix.phase }} | vCPU=$(nproc) | RAM=$(free -g | awk '/Mem:/{print $2}')G"
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          mkdir -p results_cluster/screenshots results_cluster/csv data/bz2
+          chmod -R 777 results_cluster data
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Load Hadoop+Pig+Spark image from Buildx cache
+        uses: docker/build-push-action@v6
+        with:
+          context: ./cluster-ubuntu
+          file: ./cluster-ubuntu/Dockerfile
+          tags: hadoop-pig-buoi04-test:3.3.6-0.17.0
+          load: true
+          cache-from: type=gha
+
+      - name: Restore cached Data Expo 2009 .csv.bz2
+        uses: actions/cache@v4
+        with:
+          path: data/bz2
+          key: dataexpo-2009-12y-v1-${{ hashFiles('data/download_dataexpo.sh') }}
+
+      - name: Start 3-node Hadoop cluster & run ${{ matrix.phase }}
+        run: |
+          chmod -R 777 results_cluster data
+          T0=$(date +%s)
+          docker compose -f cluster-ubuntu/docker-compose.yml up -d --no-build
+          docker exec -u hadoopuser hadoop-master bash /workspace/cluster-ubuntu/run_all_tests.sh bootstrap
+          T1=$(date +%s)
+          printf "%-20s : %d giay\n" "${{ matrix.phase }}_boot" "$((T1 - T0))" | tee -a results_cluster/timing_${{ matrix.phase }}.txt
+
+          P0=$(date +%s)
+          docker exec -u hadoopuser hadoop-master bash /workspace/cluster-ubuntu/run_all_tests.sh "${{ matrix.phase }}"
+          P1=$(date +%s)
+          printf "%-20s : %d giay\n" "${{ matrix.phase }}" "$((P1 - P0))" | tee -a results_cluster/timing_${{ matrix.phase }}.txt
+
+          if [ "${{ matrix.phase }}" = "part1a" ]; then
+            CHROME=$(command -v google-chrome || command -v chromium-browser || command -v chromium)
+            TMP_PROF=$(mktemp -d)
+            "$CHROME" --headless=new --no-sandbox --disable-gpu --hide-scrollbars --user-data-dir="$TMP_PROF" --virtual-time-budget=10000 --window-size=1366,950 --screenshot="$PWD/results_cluster/screenshots/thuchanh_hdfs_overview.png" "http://localhost:9870/dfshealth.html#tab-overview" || true
+            "$CHROME" --headless=new --no-sandbox --disable-gpu --hide-scrollbars --user-data-dir="$TMP_PROF" --virtual-time-budget=10000 --window-size=1366,950 --screenshot="$PWD/results_cluster/screenshots/thuchanh_yarn_apps.png" "http://localhost:8088/cluster/apps" || true
+            "$CHROME" --headless=new --no-sandbox --disable-gpu --hide-scrollbars --user-data-dir="$TMP_PROF" --virtual-time-budget=10000 --window-size=1366,950 --screenshot="$PWD/results_cluster/screenshots/thuchanh_jobhistory.png" "http://localhost:19888/jobhistory" || true
+            rm -rf "$TMP_PROF"
+          fi
+
+          docker compose -f cluster-ubuntu/docker-compose.yml down -v
+
+      - name: Upload ${{ matrix.phase }} results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-${{ matrix.phase }}
+          path: results_cluster/
+          if-no-files-found: ignore
+
+  merge:
+    needs: [prep, run-phases]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: results-*
+          path: merged_artifacts
+
+      - name: Merge outputs, plot charts & render terminal screenshots
+        run: |
+          mkdir -p results_cluster/csv results_cluster/screenshots
+          for d in merged_artifacts/results-*; do
+            [ -d "$d" ] && cp -a "$d"/. results_cluster/
+          done
+          cat results_cluster/timing_*.txt > results_cluster/timing_log_github.txt || true
+
+          python3 -m pip install -q pandas matplotlib
+          python3 cluster-ubuntu/plot_charts.py results_cluster
+          CHROME=$(command -v google-chrome || command -v chromium-browser || command -v chromium)
+          python3 cluster-ubuntu/render_terminal_screenshots.py "$CHROME" results_cluster
+
+          echo "=== BUOI 04 GITHUB ACTIONS TIMING SUMMARY ==="
+          cat results_cluster/timing_log_github.txt
+          echo "=== GENERATED SCREENSHOTS ==="
+          ls -1 results_cluster/screenshots | wc -l
+
+      - name: Upload merged results
+        uses: actions/upload-artifact@v4
+        with:
+          name: pig-buoi04-github-results
+          path: results_cluster/
