@@ -63,17 +63,22 @@ load_hdfs() {
   lbzip2 -dc "$BZ_DIR/1987.csv.bz2" > "$LOCAL_DIR/1987.csv"
   hdfs dfs -put -f "$LOCAL_DIR/1987.csv" /dataexpo/1987.csv
 
-  printf "%s\n" 1988 1989 1990 1991 1992 1993 1994 1995 1996 | xargs -P 4 -I{} bash -c '
-    lbzip2 -dc "'"$BZ_DIR"'/{}.csv.bz2" | hdfs dfs -put -f - "/dataexpo/{}.csv"
-  '
+  if [ "$MODE" != "1y" ]; then
+    printf "%s\n" 1988 1989 1990 1991 1992 1993 1994 1995 1996 | xargs -P 4 -I{} bash -c '
+      lbzip2 -dc "'"$BZ_DIR"'/{}.csv.bz2" | hdfs dfs -put -f - "/dataexpo/{}.csv"
+    '
+  fi
+
+  if [ "$MODE" = "10y_carriers" ] || [ "$MODE" = "10y_plus" ]; then
+    cp -f "$BZ_DIR/carriers.csv" "$LOCAL_DIR/carriers.csv"
+    hdfs dfs -put -f "$BZ_DIR/carriers.csv" /dataexpo/carriers.csv
+  fi
 
   if [ "$MODE" = "10y_plus" ]; then
     hdfs dfs -mkdir -p /dataexpo_extra
     printf "%s\n" 2004 2008 | xargs -P 2 -I{} bash -c '
       lbzip2 -dc "'"$BZ_DIR"'/{}.csv.bz2" | hdfs dfs -put -f - "/dataexpo_extra/{}.csv"
     '
-    cp -f "$BZ_DIR/carriers.csv" "$LOCAL_DIR/carriers.csv"
-    hdfs dfs -put -f "$BZ_DIR/carriers.csv" /dataexpo/carriers.csv
   fi
 
   hdfs dfs -ls /dataexpo

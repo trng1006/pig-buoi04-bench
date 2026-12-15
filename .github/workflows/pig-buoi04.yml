@@ -1,4 +1,4 @@
-name: Buoi 04 Apache Pig on Hadoop (7-VM Parallel Benchmark)
+name: Buoi 04 Apache Pig (14-VM 2-Tier Light/Heavy Benchmark)
 
 on:
   push:
@@ -6,76 +6,22 @@ on:
   workflow_dispatch:
 
 jobs:
-  prep:
+  run-light:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Print runner specs & free disk space
-        run: |
-          echo "vCPU=$(nproc) | RAM=$(free -g | awk '/Mem:/{print $2}')G"
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
-          df -h /
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Build & cache Hadoop 3.3.6 + Pig 0.17.0 + Spark 3.5.3 image
-        uses: docker/build-push-action@v6
-        with:
-          context: ./cluster-ubuntu
-          file: ./cluster-ubuntu/Dockerfile
-          tags: hadoop-pig-buoi04-test:3.3.6-0.17.0
-          load: false
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      - name: Cache Data Expo 2009 (.csv.bz2 + carriers.csv)
-        id: data-cache
-        uses: actions/cache@v4
-        with:
-          path: data/bz2
-          key: dataexpo-2009-12y-v1-${{ hashFiles('data/download_dataexpo.sh') }}
-
-      - name: Parallel fetch dataset on cache miss
-        if: steps.data-cache.outputs.cache-hit != 'true'
-        run: |
-          mkdir -p results_cluster data/bz2
-          T0=$(date +%s)
-          BZ_DIR="$PWD/data/bz2" bash data/download_dataexpo.sh fetch
-          T1=$(date +%s)
-          printf "%-20s : %d giay\n" "prep_fetch_12y" "$((T1 - T0))" | tee results_cluster/timing_prep.txt
-
-      - name: Upload prep timing
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: results-prep
-          path: results_cluster/timing_prep.txt
-          if-no-files-found: ignore
-
-  run-phases:
-    needs: [prep]
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        phase: [part1a, part1b, part2a, part2b, bt15, bt21_24, bt25]
+        phase: [bt25, bai1_2_bt01, bai3_4_5, muc6, bt02_05, bt06_09, bt16_17, bt18_19]
     steps:
       - uses: actions/checkout@v4
-
-      - name: Print runner specs & free disk space
+      - name: Free disk space & prep dirs
         run: |
-          echo "Job=${{ matrix.phase }} | vCPU=$(nproc) | RAM=$(free -g | awk '/Mem:/{print $2}')G"
+          echo "LIGHT Job=${{ matrix.phase }} | vCPU=$(nproc) | RAM=$(free -g | awk '/Mem:/{print $2}')G"
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
           mkdir -p results_cluster/screenshots results_cluster/csv data/bz2
           chmod -R 777 results_cluster data
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
+      - uses: docker/setup-buildx-action@v3
       - name: Load Hadoop+Pig+Spark image from Buildx cache
         uses: docker/build-push-action@v6
         with:
@@ -84,14 +30,17 @@ jobs:
           tags: hadoop-pig-buoi04-test:3.3.6-0.17.0
           load: true
           cache-from: type=gha
-
       - name: Restore cached Data Expo 2009 .csv.bz2
+        id: data-cache
         uses: actions/cache@v4
         with:
           path: data/bz2
-          key: dataexpo-2009-12y-v1-${{ hashFiles('data/download_dataexpo.sh') }}
-
-      - name: Start 3-node Hadoop cluster & run ${{ matrix.phase }}
+          key: dataexpo-2009-12y-v1
+          restore-keys: dataexpo-2009-12y-v1-
+      - name: Fallback fetch if cache miss
+        if: steps.data-cache.outputs.cache-hit != 'true'
+        run: BZ_DIR="$PWD/data/bz2" bash data/download_dataexpo.sh fetch
+      - name: Run ${{ matrix.phase }}
         run: |
           chmod -R 777 results_cluster data
           T0=$(date +%s)
@@ -99,13 +48,11 @@ jobs:
           docker exec -u hadoopuser hadoop-master bash /workspace/cluster-ubuntu/run_all_tests.sh bootstrap
           T1=$(date +%s)
           printf "%-20s : %d giay\n" "${{ matrix.phase }}_boot" "$((T1 - T0))" | tee -a results_cluster/timing_${{ matrix.phase }}.txt
-
           P0=$(date +%s)
           docker exec -u hadoopuser hadoop-master bash /workspace/cluster-ubuntu/run_all_tests.sh "${{ matrix.phase }}"
           P1=$(date +%s)
           printf "%-20s : %d giay\n" "${{ matrix.phase }}" "$((P1 - P0))" | tee -a results_cluster/timing_${{ matrix.phase }}.txt
-
-          if [ "${{ matrix.phase }}" = "part1a" ]; then
+          if [ "${{ matrix.phase }}" = "bai1_2_bt01" ]; then
             CHROME=$(command -v google-chrome || command -v chromium-browser || command -v chromium)
             TMP_PROF=$(mktemp -d)
             "$CHROME" --headless=new --no-sandbox --disable-gpu --hide-scrollbars --user-data-dir="$TMP_PROF" --virtual-time-budget=10000 --window-size=1366,950 --screenshot="$PWD/results_cluster/screenshots/thuchanh_hdfs_overview.png" "http://localhost:9870/dfshealth.html#tab-overview" || true
@@ -113,51 +60,164 @@ jobs:
             "$CHROME" --headless=new --no-sandbox --disable-gpu --hide-scrollbars --user-data-dir="$TMP_PROF" --virtual-time-budget=10000 --window-size=1366,950 --screenshot="$PWD/results_cluster/screenshots/thuchanh_jobhistory.png" "http://localhost:19888/jobhistory" || true
             rm -rf "$TMP_PROF"
           fi
-
           docker compose -f cluster-ubuntu/docker-compose.yml down -v
-
-      - name: Upload ${{ matrix.phase }} results
+      - uses: actions/upload-artifact@v4
         if: always()
-        uses: actions/upload-artifact@v4
         with:
-          name: results-${{ matrix.phase }}
+          name: results-light-${{ matrix.phase }}
           path: results_cluster/
           if-no-files-found: ignore
 
-  merge:
-    needs: [prep, run-phases]
-    if: always()
+  run-heavy:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        phase: [bt11_12, bt13_14, bt15_1y, bt15_10y, bt21_22, bt23_24]
     steps:
       - uses: actions/checkout@v4
-
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
+      - name: Free disk space & prep dirs
+        run: |
+          echo "HEAVY Job=${{ matrix.phase }} | vCPU=$(nproc) | RAM=$(free -g | awk '/Mem:/{print $2}')G"
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          mkdir -p results_cluster/screenshots results_cluster/csv data/bz2
+          chmod -R 777 results_cluster data
+      - uses: docker/setup-buildx-action@v3
+      - name: Load Hadoop+Pig+Spark image from Buildx cache
+        uses: docker/build-push-action@v6
         with:
-          pattern: results-*
-          path: merged_artifacts
+          context: ./cluster-ubuntu
+          file: ./cluster-ubuntu/Dockerfile
+          tags: hadoop-pig-buoi04-test:3.3.6-0.17.0
+          load: true
+          cache-from: type=gha
+      - name: Restore cached Data Expo 2009 .csv.bz2
+        id: data-cache
+        uses: actions/cache@v4
+        with:
+          path: data/bz2
+          key: dataexpo-2009-12y-v1
+          restore-keys: dataexpo-2009-12y-v1-
+      - name: Fallback fetch if cache miss
+        if: steps.data-cache.outputs.cache-hit != 'true'
+        run: BZ_DIR="$PWD/data/bz2" bash data/download_dataexpo.sh fetch
+      - name: Run ${{ matrix.phase }}
+        run: |
+          chmod -R 777 results_cluster data
+          T0=$(date +%s)
+          docker compose -f cluster-ubuntu/docker-compose.yml up -d --no-build
+          docker exec -u hadoopuser hadoop-master bash /workspace/cluster-ubuntu/run_all_tests.sh bootstrap
+          T1=$(date +%s)
+          printf "%-20s : %d giay\n" "${{ matrix.phase }}_boot" "$((T1 - T0))" | tee -a results_cluster/timing_${{ matrix.phase }}.txt
+          P0=$(date +%s)
+          docker exec -u hadoopuser hadoop-master bash /workspace/cluster-ubuntu/run_all_tests.sh "${{ matrix.phase }}"
+          P1=$(date +%s)
+          printf "%-20s : %d giay\n" "${{ matrix.phase }}" "$((P1 - P0))" | tee -a results_cluster/timing_${{ matrix.phase }}.txt
+          docker compose -f cluster-ubuntu/docker-compose.yml down -v
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-heavy-${{ matrix.phase }}
+          path: results_cluster/
+          if-no-files-found: ignore
 
-      - name: Merge outputs, plot charts & render terminal screenshots
+  merge-light:
+    needs: [run-light]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: results-light-*
+          path: merged_light
+      - name: Stitch Bai 1-5, plot light charts & render light screenshots
         run: |
           mkdir -p results_cluster/csv results_cluster/screenshots
-          for d in merged_artifacts/results-*; do
-            [ -d "$d" ] && cp -a "$d"/. results_cluster/
-          done
-          cat results_cluster/timing_*.txt > results_cluster/timing_log_github.txt || true
-
+          for d in merged_light/results-light-*; do [ -d "$d" ] && cp -a "$d"/. results_cluster/; done
+          cat results_cluster/timing_*.txt > results_cluster/timing_light.txt || true
+          if [ -f results_cluster/csv/bai1_month_delay.csv ] && [ -f results_cluster/csv/bai3_best5_carrier.csv ]; then
+            {
+              echo "=== Bai 1: Tong thoi gian tre duong theo thang (1987-1996, dataset) ==="
+              echo "Month,ArrDelay_min,DepDelay_min"; cat results_cluster/csv/bai1_month_delay.csv
+              echo ""; echo "=== Bai 2: Thang co tong tre lon nhat (valid) ==="
+              echo "-- Top ArrDelay:"; head -n 3 results_cluster/csv/bai2_max_arr.csv
+              echo "-- Top DepDelay:"; head -n 3 results_cluster/csv/bai2_max_dep.csv
+              echo ""; echo "=== Bai 3: 5 hang co ArrDelay TB thap nhat ==="
+              echo "Carrier,AvgArr,NFlights"; cat results_cluster/csv/bai3_best5_carrier.csv
+              echo ""; echo "=== Bai 4: 10 san bay xuat phat co tong ArrDelay duong cao nhat ==="
+              echo "Origin,TotArrDelay,NLate"; cat results_cluster/csv/bai4_top10_origin.csv
+              echo ""; echo "=== Bai 5: Ty le chuyen bay bi tre theo thang ==="
+              echo "Month,NFlights,DelayPct"; cat results_cluster/csv/bai5_month_delay_rate.csv
+            } > results_cluster/thuchanh_bai1_5.txt
+          fi
           python3 -m pip install -q pandas matplotlib
           python3 cluster-ubuntu/plot_charts.py results_cluster
           CHROME=$(command -v google-chrome || command -v chromium-browser || command -v chromium)
           python3 cluster-ubuntu/render_terminal_screenshots.py "$CHROME" results_cluster
-
-          echo "=== BUOI 04 GITHUB ACTIONS TIMING SUMMARY ==="
-          cat results_cluster/timing_log_github.txt
-          echo "=== GENERATED SCREENSHOTS ==="
+          echo "=== LIGHT TIER TIMING ==="
+          cat results_cluster/timing_light.txt
+          echo "=== LIGHT SCREENSHOTS ==="
           ls -1 results_cluster/screenshots | wc -l
-
-      - name: Upload merged results
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: pig-buoi04-github-results
+          name: pig-buoi04-light-results
+          path: results_cluster/
+
+  merge-final:
+    needs: [run-light, run-heavy]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: results-*
+          path: merged_all
+      - name: Merge ALL 14 VMs, stitch Bai 1-5 & BT15, plot all charts & screenshots
+        run: |
+          mkdir -p results_cluster/csv results_cluster/screenshots
+          for d in merged_all/results-*; do [ -d "$d" ] && cp -a "$d"/. results_cluster/; done
+          cat results_cluster/timing_*.txt > results_cluster/timing_log_github.txt || true
+          if [ -f results_cluster/csv/bai1_month_delay.csv ] && [ -f results_cluster/csv/bai3_best5_carrier.csv ]; then
+            {
+              echo "=== Bai 1: Tong thoi gian tre duong theo thang (1987-1996, dataset) ==="
+              echo "Month,ArrDelay_min,DepDelay_min"; cat results_cluster/csv/bai1_month_delay.csv
+              echo ""; echo "=== Bai 2: Thang co tong tre lon nhat (valid) ==="
+              echo "-- Top ArrDelay:"; head -n 3 results_cluster/csv/bai2_max_arr.csv
+              echo "-- Top DepDelay:"; head -n 3 results_cluster/csv/bai2_max_dep.csv
+              echo ""; echo "=== Bai 3: 5 hang co ArrDelay TB thap nhat ==="
+              echo "Carrier,AvgArr,NFlights"; cat results_cluster/csv/bai3_best5_carrier.csv
+              echo ""; echo "=== Bai 4: 10 san bay xuat phat co tong ArrDelay duong cao nhat ==="
+              echo "Origin,TotArrDelay,NLate"; cat results_cluster/csv/bai4_top10_origin.csv
+              echo ""; echo "=== Bai 5: Ty le chuyen bay bi tre theo thang ==="
+              echo "Month,NFlights,DelayPct"; cat results_cluster/csv/bai5_month_delay_rate.csv
+            } > results_cluster/thuchanh_bai1_5.txt
+          fi
+          if [ -f results_cluster/csv/bt15_times_1y.csv ] && [ -f results_cluster/csv/bt15_times_10y.csv ]; then
+            {
+              cat results_cluster/csv/bt15_times_1y.csv
+              tail -n +2 results_cluster/csv/bt15_times_10y.csv
+            } > results_cluster/csv/bt15_times.csv
+            {
+              echo "=== BT15: Bang thoi gian thuc thi Pig (Bai 3) ==="
+              cat results_cluster/csv/bt15_times.csv
+              echo ""; echo "=== Ket qua 10 nam (default_parallel=4) ==="
+              cat results_cluster/csv/bt15_c_par4_result.csv
+            } > results_cluster/bt15_output.txt
+          fi
+          python3 -m pip install -q pandas matplotlib
+          python3 cluster-ubuntu/plot_charts.py results_cluster
+          CHROME=$(command -v google-chrome || command -v chromium-browser || command -v chromium)
+          python3 cluster-ubuntu/render_terminal_screenshots.py "$CHROME" results_cluster
+          echo "=== BUOI 04 14-VM FULL TIMING SUMMARY ==="
+          cat results_cluster/timing_log_github.txt
+          echo "=== TOTAL SCREENSHOTS ==="
+          ls -1 results_cluster/screenshots | wc -l
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pig-buoi04-full-14vm-results
           path: results_cluster/
